@@ -3,6 +3,7 @@ import { createInitialStateFactory } from './entity_state'
 import { createSelectorsFactory } from './state_selectors'
 import { createSortedStateAdapter } from './sorted_state_adapter'
 import { createUnsortedStateAdapter } from './unsorted_state_adapter'
+import { createOptimisticStateAdapter } from './optimistic_state_adapter'
 import type { WithRequiredProp } from '../tsHelpers'
 
 export function createEntityAdapter<T, Id extends EntityId>(
@@ -34,6 +35,7 @@ export function createEntityAdapter<T>(
   const stateAdapter = sortComparer
     ? createSortedStateAdapter(selectId, sortComparer)
     : createUnsortedStateAdapter(selectId)
+  const optimisticAdapter = createOptimisticStateAdapter(selectId, stateAdapter)
   const stateFactory = createInitialStateFactory(stateAdapter)
   const selectorsFactory = createSelectorsFactory<T, EntityId>()
 
@@ -43,5 +45,6 @@ export function createEntityAdapter<T>(
     ...stateFactory,
     ...selectorsFactory,
     ...stateAdapter,
+    ...optimisticAdapter,
   }
 }

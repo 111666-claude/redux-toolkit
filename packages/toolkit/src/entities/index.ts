@@ -5,4 +5,13 @@ export type {
   Update,
   IdSelector,
   Comparer,
+  OptimisticMutationId,
+  OptimisticChange,
+  OptimisticPatch,
+  OptimisticEntityState,
+  OptimisticEntityStateAdapter,
+  OptimisticApplyStatus,
+  OptimisticConfirmStatus,
+  OptimisticRollbackStatus,
+  OptimisticResult,
 } from './models'

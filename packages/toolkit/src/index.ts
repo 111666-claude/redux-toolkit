@@ -110,6 +110,15 @@ export type {
   RemoveManyFilter,
   IdSelector,
   Comparer,
+  OptimisticMutationId,
+  OptimisticChange,
+  OptimisticPatch,
+  OptimisticEntityState,
+  OptimisticEntityStateAdapter,
+  OptimisticApplyStatus,
+  OptimisticConfirmStatus,
+  OptimisticRollbackStatus,
+  OptimisticResult,
 } from './entities/models'
 
 export {

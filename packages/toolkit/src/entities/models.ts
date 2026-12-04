@@ -41,6 +41,106 @@ export interface EntityState<T, Id extends EntityId> {
 }
 
 /**
+ * Identifies a single optimistic operation so it can later be confirmed,
+ * rolled back, or recognized as a duplicate submission.
+ *
+ * @public
+ */
+export type OptimisticMutationId = string | number
+
+/**
+ * A local change that is applied immediately and reconciled once the
+ * server responds.
+ *
+ * @public
+ */
+export type OptimisticChange<T, Id extends EntityId> =
+  | { type: 'add'; entity: T }
+  | { type: 'update'; update: Update<T, Id> }
+  | { type: 'remove'; id: Id }
+
+/**
+ * The reversible record of an optimistic change. Snapshots are plain
+ * (non-draft) values captured when the change was applied, so a rollback
+ * can restore the original entity value and its original position in
+ * `ids`, and a confirm can detect whether a newer local state has since
+ * replaced the optimistic one.
+ *
+ * @public
+ */
+export interface OptimisticPatch<T, Id extends EntityId> {
+  mutationId: OptimisticMutationId
+  changeType: 'add' | 'update' | 'remove'
+  /** Id of the target entity before the change was applied. */
+  id: Id
+  /** Id of the entity as applied (differs from `id` if the change renamed it). */
+  appliedId: Id
+  /** Entity snapshot before the change, or `undefined` if it did not exist. */
+  previous: T | undefined
+  /** Index in `ids` before the change, or `-1` if the entity was absent. */
+  previousIndex: number
+  /** Entity snapshot as optimistically applied, or `undefined` for removals. */
+  applied: T | undefined
+}
+
+/**
+ * An {@link EntityState} that also tracks not-yet-confirmed optimistic
+ * changes. The extra key is optional so that state created before this
+ * capability existed keeps working unchanged.
+ *
+ * @public
+ */
+export interface OptimisticEntityState<T, Id extends EntityId>
+  extends EntityState<T, Id> {
+  pendingOptimistic?: Record<string, OptimisticPatch<T, Id>>
+}
+
+/**
+ * Outcome of {@link OptimisticEntityStateAdapter.applyOptimistic}:
+ * - `'applied'`: the change was applied and a reversible patch was recorded
+ * - `'duplicate'`: an operation with the same mutation id is already
+ *   pending; the state was left untouched
+ *
+ * @public
+ */
+export type OptimisticApplyStatus = 'applied' | 'duplicate'
+
+/**
+ * Outcome of {@link OptimisticEntityStateAdapter.confirmOptimistic}:
+ * - `'confirmed'`: the operation is finished; the server entity (if any)
+ *   replaced the optimistic one
+ * - `'kept-local'`: a newer local state replaced the optimistic one since
+ *   it was applied, so the (stale) server result was refused
+ * - `'not-found'`: no pending operation with this mutation id
+ *
+ * @public
+ */
+export type OptimisticConfirmStatus = 'confirmed' | 'kept-local' | 'not-found'
+
+/**
+ * Outcome of {@link OptimisticEntityStateAdapter.rollbackOptimistic}:
+ * - `'rolled-back'`: the original entity value and position were restored
+ * - `'kept-local'`: a newer local state replaced the optimistic one since
+ *   it was applied, so it was left untouched
+ * - `'not-found'`: no pending operation with this mutation id
+ *
+ * @public
+ */
+export type OptimisticRollbackStatus = 'rolled-back' | 'kept-local' | 'not-found'
+
+/**
+ * The result of an optimistic adapter operation: the (possibly unchanged)
+ * state plus a status that distinguishes success, cancellation and
+ * duplicate or unknown submissions.
+ *
+ * @public
+ */
+export interface OptimisticResult<State, Status extends string> {
+  state: State
+  status: Status
+}
+
+/**
  * @public
  */
 export interface EntityAdapterOptions<T, Id extends EntityId> {
@@ -174,6 +274,37 @@ export interface EntityStateAdapter<T, Id extends EntityId> {
 }
 
 /**
+ * Optimistic-list editing operations. Each optimistic change records a
+ * reversible {@link OptimisticPatch} inside the state (under the optional
+ * `pendingOptimistic` key), so it can later be confirmed against the
+ * server result or rolled back to the original value and position.
+ *
+ * Like the other adapter methods these accept either a plain state or an
+ * Immer draft; unlike them they return an {@link OptimisticResult} so that
+ * success, cancellation and duplicate submissions stay distinguishable.
+ *
+ * @public
+ */
+export interface OptimisticEntityStateAdapter<T, Id extends EntityId> {
+  applyOptimistic<S extends DraftableEntityState<T, Id>>(
+    state: PreventAny<S, T, Id>,
+    mutationId: OptimisticMutationId,
+    change: OptimisticChange<T, Id>,
+  ): OptimisticResult<S, OptimisticApplyStatus>
+
+  confirmOptimistic<S extends DraftableEntityState<T, Id>>(
+    state: PreventAny<S, T, Id>,
+    mutationId: OptimisticMutationId,
+    serverEntity?: T,
+  ): OptimisticResult<S, OptimisticConfirmStatus>
+
+  rollbackOptimistic<S extends DraftableEntityState<T, Id>>(
+    state: PreventAny<S, T, Id>,
+    mutationId: OptimisticMutationId,
+  ): OptimisticResult<S, OptimisticRollbackStatus>
+}
+
+/**
  * @public
  */
 export interface EntitySelectors<T, V, IdType extends EntityId> {
@@ -205,6 +336,7 @@ export interface EntityStateFactory<T, Id extends EntityId> {
 export interface EntityAdapter<T, Id extends EntityId>
   extends
     EntityStateAdapter<T, Id>,
+    OptimisticEntityStateAdapter<T, Id>,
     EntityStateFactory<T, Id>,
     Required<EntityAdapterOptions<T, Id>> {
   getSelectors(
