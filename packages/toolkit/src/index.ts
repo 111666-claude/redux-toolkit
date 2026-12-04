@@ -25,6 +25,78 @@ export type {
   EnhancedStore,
 } from './configureStore'
 export type { DevToolsEnhancerOptions } from './devtoolsExtension'
+
+export {
+  // Safe, bounded summarization for DevTools-recorded state and actions.
+  summarizeSafe,
+  safeSummarizeSync,
+  safeSummarize,
+  summarizeSafely,
+  safeSummarizeAsync,
+  createSafeSummarizer,
+  safeStringify,
+  safeSerialize,
+  summarizeAction,
+  summarizeState,
+  formatSafeSummary,
+  getReadableType,
+  SAFE_SUMMARY_DEFAULTS,
+} from './devtoolsSafeSummary'
+export type {
+  SafeSummary,
+  SafeSummaryOptions,
+  SafeSummaryStats,
+  SafeSummaryIssue,
+  SafeSummaryIssueKind,
+  SafeSummaryMarker,
+  SafeSummaryOutcome,
+  SafeSummaryOutcomeStatus,
+  SafeSummaryErrorInfo,
+  SafeSummarizer,
+} from './devtoolsSafeSummary'
+
+export {
+  // Lifecycle-managed, failure-safe DevTools recorder and integration.
+  createDevToolsRecorder,
+  createSafeDevToolsRecorder,
+  createDevToolsSafeRecorder,
+  createDevToolsRecording,
+  createDevToolsRecordingEnhancer,
+  createSafeDevToolsEnhancer,
+  createDevToolsRecordingMiddleware,
+  createDevToolsSafeRecordingMiddleware,
+  createTransactionBatcher,
+  createNotificationBatcher,
+  isDevToolsReplayAction,
+  isReplayControlAction,
+  DEVTOOLS_REPLAY_ACTION_PATTERNS,
+  DEVTOOLS_REPLAY_ACTION_TYPES,
+  DEVTOOLS_RECORDER_DEFAULT_MAX_AGE,
+  DEVTOOLS_RECORDER_DEFAULT_RESULT_LOG_SIZE,
+} from './devtoolsRecording'
+export type {
+  DevToolsRecorder,
+  DevToolsRecorderOptions,
+  DevToolsRecordResult,
+  DevToolsRecordStatus,
+  DevToolsRecordSuccess,
+  DevToolsRecordFailed,
+  DevToolsRecordCancelled,
+  DevToolsRecordSkipped,
+  DevToolsHistoryEntry,
+  DevToolsEntrySource,
+  DevToolsRecordingSink,
+  DevToolsConnection,
+  DevToolsRecordingEnhancerOptions,
+  DevToolsRecordingMiddlewareOptions,
+  DevToolsRecordingStore,
+  RecordOptions,
+  RecorderDisposeResult,
+  RecorderErrorInfo,
+  TransactionBatcher,
+  BatcherDisposeResult,
+} from './devtoolsRecording'
+export * as devtoolsSafeRecording from './devtools'
 export {
   // js
   createAction,
