@@ -198,6 +198,32 @@ export type {
 export { createDynamicMiddleware } from './dynamicMiddleware/index'
 
 export {
+  createRequestInjection,
+  createScopedStore,
+  InjectionValidationError,
+} from './requestInjection/index'
+export type {
+  BeginRequestOptions,
+  CommitResult,
+  CreateScopedStoreOptions,
+  InjectionConflictPolicy,
+  InjectionDegradation,
+  InjectionDegradationCode,
+  InjectionGenerationStatus,
+  InjectionModule,
+  InjectionReducersInput,
+  InjectionSliceLike,
+  InjectModuleOptions,
+  InjectSliceConfig,
+  InjectedModuleHandle,
+  LegacyInjectionSeed,
+  RequestGeneration,
+  RequestInjectionManager,
+  RequestInjectionOptions,
+  ScopedStoreResult,
+} from './requestInjection/index'
+
+export {
   SHOULD_AUTOBATCH,
   prepareAutoBatched,
   autoBatchEnhancer,

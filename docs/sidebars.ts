@@ -99,6 +99,7 @@ const sidebars = {
             'api/actionCreatorMiddleware',
             'api/createListenerMiddleware',
             'api/createDynamicMiddleware',
+            'api/createRequestInjection',
             'api/getDefaultEnhancers',
             'api/autoBatchEnhancer',
           ],

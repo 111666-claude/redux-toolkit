@@ -1,0 +1,342 @@
+---
+id: createRequestInjection
+title: createRequestInjection
+sidebar_label: createRequestInjection
+hide_title: true
+---
+
+&nbsp;
+
+# `createRequestInjection`
+
+## Overview
+
+`createRequestInjection` provides **request-generation-scoped** lazy injection of
+slices (reducers) and middleware. It is the SSR-safe counterpart to
+[`createDynamicMiddleware`](./createDynamicMiddleware) and
+[`combineSlices`](./combineSlices): every injection is bound to a store instance
+and a request **generation**, so a server rendering route-by-route never lets a
+previous (or late) injection mutate the reducer/middleware set seen by another
+request.
+
+The existing global injection APIs keep working unchanged. This API is additive
+and is the recommended path for server-rendered applications that lazy-load route
+modules.
+
+## The problem it solves
+
+With a module-level `createDynamicMiddleware()` instance or a module-level
+`combineSlices(...).inject(...)` root reducer, the injected registry is shared by
+every store that uses it. In an SSR server:
+
+- requests may reuse a store (or share the same root reducer / dynamic middleware
+  instance),
+- a route module can finish loading **after** the response has been rendered,
+- injections from one request therefore leak into the next request's already
+  rendered tree.
+
+`createRequestInjection` instead gives each `beginRequest()` generation its own
+private reducer map and middleware list, seeded only from the static
+configuration. Injections are staged, validated, and only then atomically
+committed to the store's active path. When the request ends, unfinished module
+loads are cancelled (their results are discarded) and tracked subscriptions and
+disposers are released.
+
+## Recommended SSR setup: `createScopedStore`
+
+For SSR, create one scoped store per request (the standard store-lifetime
+pattern). `createScopedStore` wires the stable bridge reducer and meta-middleware
+into `configureStore` and binds the manager to the store automatically.
+
+```ts title="server/routeStore.ts"
+import { createScopedStore, createSlice } from '@reduxjs/toolkit'
+
+const shellSlice = createSlice({
+  name: 'shell',
+  initialState: { locale: 'en' },
+  reducers: {},
+})
+
+// Called once per SSR request.
+export function makeRequestStore() {
+  return createScopedStore({
+    // Static reducers present in every request generation.
+    reducers: { shell: shellSlice.reducer },
+    // RTK's default middleware (thunk, invariant checks, ...) is kept as the
+    // outer chain automatically. Add static scoped middleware here if needed.
+    // scopedMiddleware: [someStaticMiddleware],
+  })
+}
+```
+
+Then per route request:
+
+```ts title="server/renderRoute.ts"
+import { renderToString } from 'react-dom/server'
+import { Provider } from 'react-redux'
+import { makeRequestStore } from './routeStore'
+
+export async function renderRoute(routeModuleLoader: () => Promise<unknown>) {
+  const { store, beginRequest } = makeRequestStore()
+
+  // A new generation bound to this store instance.
+  const request = beginRequest()
+
+  try {
+    // Idempotent by module key / reducer path / middleware reference.
+    await request.injectModule(routeModuleLoader, { key: 'route-home' })
+
+    // Validate the whole plan and switch the active path atomically. On
+    // failure this resolves to a degraded result instead of partially applying.
+    const result = await request.commit()
+    if (!result.committed) {
+      // Explicit degradation: render a fallback / error page using the base
+      // store state. `result.degradation` describes what could not be converted.
+      return renderFallback(result.degradation)
+    }
+
+    const html = renderToString(
+      <Provider store={store}>
+        <RoutePage />
+      </Provider>,
+    )
+    return html
+  } finally {
+    // Cancel pending loads, release subscriptions/disposers, restore base.
+    await request.end()
+  }
+}
+```
+
+Because each request gets its own store and manager, concurrent requests are
+fully isolated even while modules load asynchronously.
+
+## Manual wiring with `createRequestInjection`
+
+If you want to keep an existing `configureStore` setup (for example a shared
+store reused across sequential requests), create the manager once and wire its
+stable bridges exactly like `createDynamicMiddleware().middleware`:
+
+```ts
+import { configureStore, createRequestInjection } from '@reduxjs/toolkit'
+
+const injection = createRequestInjection({
+  reducers: { shell: shellSlice.reducer },
+  // Static middleware seeded into every generation's scoped chain.
+  middleware: [analyticsMiddleware],
+})
+
+const store = configureStore({
+  reducer: injection.reducer,
+  middleware: (getDefaultMiddleware) =>
+    getDefaultMiddleware().prepend(injection.middleware),
+})
+
+// Enables request.subscribe() and the post-commit state initialization.
+injection.bind(store)
+
+const request = injection.beginRequest()
+```
+
+One manager/bridge pair is intended for one store instance. To serve multiple
+stores, create another manager (or use `createScopedStore` per request).
+
+## Injecting slices and middleware
+
+```ts
+const request = injection.beginRequest()
+
+// A createSlice result, RTK Query API, or { reducerPath, reducer } object.
+request.injectSlice(routeSlice)
+
+// Mount a plain reducer at an explicit path.
+request.injectReducer('widgets', widgetsReducer)
+
+// Middleware keeps insertion order and is deduplicated by function reference.
+request.injectMiddleware(routeMiddleware, listenerMiddleware.middleware)
+```
+
+Re-injecting the same slice reference at the same path, the same middleware
+function, or the same module key is a no-op (idempotent). Injecting a different
+reducer reference at an already-mounted path is a conflict unless
+`overrideExisting: true` (or the `'override'` conflict policy) is used.
+
+## Lazy route modules
+
+`injectModule` accepts a loader returning either an ES module namespace or an
+[`InjectionModule`](#injectionmodule-shape) shape. Supported exports are:
+
+- a slice-like object (`{ reducerPath, reducer }`),
+- `{ slices, reducers, middleware, dispose }`,
+- a `default` export carrying any of the above.
+
+```ts
+const handle = await request.injectModule(
+  () => import('./routes/home'),
+  { key: 'route-home' }, // stable idempotency key; defaults to the loader reference
+)
+
+// handle.applied === true once staged; handle.cancelled === true if the
+// generation ended before the loader settled.
+```
+
+The load is tied to the generation's `AbortSignal` lifecycle: if `request.end()`
+runs before the dynamic import resolves, the settled module is discarded and
+its reducers/middleware are never activated. Modules may return a `dispose`
+hook, which runs when the generation ends.
+
+## Lifecycle: stage → validate → commit → end
+
+| Method            | Meaning                                                                 |
+| ----------------- | ----------------------------------------------------------------------- |
+| `beginRequest()`  | Creates an isolated generation seeded from the static base sets.        |
+| `injectSlice()` / `injectReducer()` / `injectMiddleware()` / `injectModule()` | Stage entries into the private generation. |
+| `validate()`      | Awaits module loads and reports conflicts/invalid entries without changing the active path. |
+| `commit()`        | Validates the full plan; only on success atomically switches the store's active generation and initializes new reducer keys. |
+| `rollback()`      | Runtime rollback: restores the previously active (usually base) path and re-initializes state. No process restart required. |
+| `end()`           | Aborts pending loads, runs disposers and unsubscribes, restores the previous path. Idempotent. |
+
+`commit()` returns a `CommitResult`:
+
+```ts
+const result = await request.commit()
+// { committed: boolean, status: 'committed' | 'degraded' | ...,
+//   generationId: string, degradation: InjectionDegradation | null }
+```
+
+A successful commit dispatches a namespaced init action through the store so
+newly mounted reducer keys receive their initial state immediately (controlled
+by `initializeState`). Existing hydrated state for unchanged keys is preserved.
+
+## Explicit degradation instead of partial success
+
+By default (`onConflict: 'degrade'`, `onModuleError: 'degrade'`), any conflict,
+failed module load, invalid middleware, or unconvertible legacy seed causes the
+whole generation to enter the `'degraded'` status with a typed
+`InjectionDegradation` report (`code` is one of `REDUCER_CONFLICT`,
+`MODULE_LOAD_FAILED`, `MODULE_CANCELLED`, `MIDDLEWARE_INVALID`,
+`UNSAFE_MIGRATION`, `VALIDATION_FAILED`, `GENERATION_ENDED`). The active path
+stays on the previous generation, so the request renders a deliberate fallback
+rather than a half-injected store.
+
+```ts
+const injection = createRequestInjection({
+  onConflict: 'degrade', // or 'error' (commit rejects with InjectionValidationError)
+  onModuleError: 'degrade',
+  onDegrade: (degradation, generation) => {
+    reportToMonitoring(degradation)
+  },
+})
+```
+
+With `onConflict: 'error'` / `onModuleError: 'error'`, `commit()` rejects with
+an `InjectionValidationError` aggregating every issue found.
+
+## Migration and coexistence
+
+The new path is additive and coexists with the legacy public behavior:
+
+- The existing [`createDynamicMiddleware`](./createDynamicMiddleware) instance can
+  stay in the same store chain alongside `injection.middleware`; the scoped
+  manager never reads or mutates the legacy instance's registry.
+- Existing [`combineSlices`](./combineSlices) static slices and
+  `slice.injectInto(rootReducer)` continue to work unchanged.
+- A legacy global-registry snapshot can be adopted per request via
+  `beginRequest({ legacySeed: { slices, reducers, middleware } })`. Entries are
+  validated and converted into scoped entries; anything that cannot be safely
+  converted forces an explicit `UNSAFE_MIGRATION` degradation before commit.
+- `request.rollback()` and `injection.rollbackActive()` switch the default path
+  back at runtime; `request.end()` fully releases the generation. Rollback does
+  not require restarting the process.
+
+## Browser / SPA compatibility
+
+In a client-only SPA you can keep one long-lived generation in **live** mode,
+which activates immediately and applies injections on the next dispatch — the
+same ergonomics as classic dynamic injection:
+
+```ts
+const request = injection.beginRequest({ live: true })
+request.injectSlice(lazySlice)
+// The next dispatch runs the rebuilt reducer/middleware sets.
+```
+
+The bridge middleware preserves insertion order and supports the same nested
+dispatch behavior as `createDynamicMiddleware` (middleware added while handling
+an action is picked up on the re-entrant dispatch). Static reducers and the
+store's normal middleware chain (including RTK defaults) are untouched.
+
+## Subscriptions and disposables
+
+```ts
+const unsubscribe = request.subscribe(() => {
+  // react-redux / manual store subscription; released on request.end()
+})
+
+request.trackDisposable(() => {
+  // release a listener middleware subscription, event listener, timer, ...
+})
+```
+
+Module `dispose` hooks and tracked disposables are all awaited (with
+`Promise.allSettled`) when the generation ends; a throwing disposer is logged in
+development but does not prevent cleanup of the others.
+
+## TypeScript
+
+`createRequestInjection<State, Dispatch>()` accepts optional state and dispatch
+type parameters for middleware compatibility, mirroring
+`createDynamicMiddleware`:
+
+```ts
+interface RootState {
+  counter: { value: number }
+}
+type AppDispatch = ThunkDispatch<RootState, undefined, UnknownAction>
+
+const injection = createRequestInjection<RootState, AppDispatch>()
+```
+
+Slice/reducer inputs use `any` at the boundary so concrete `createSlice` results
+are accepted without variance friction, while incompatible middleware
+references are rejected when the manager is parameterized. The stable
+`injection.reducer` and `injection.middleware` bridges type-check directly in
+`configureStore`.
+
+## API reference
+
+### `createRequestInjection(options?)`
+
+Returns a `RequestInjectionManager`:
+
+- `reducer` — stable root reducer bridge.
+- `middleware` — stable meta-middleware bridge.
+- `baseGeneration` — the static base generation.
+- `activeGeneration` — the currently committed generation.
+- `bind(store)` — bind to a concrete store.
+- `beginRequest(options?)` — create a `RequestGeneration`.
+- `rollbackActive()` — roll the active request back to base.
+- `dispose()` — end all generations.
+
+### `createScopedStore(options?)`
+
+Creates a `configureStore` store wired to a manager and returns
+`{ store, injection, beginRequest }`. Accepts all `configureStore` options
+except `reducer` (the bridge owns it), plus `reducers`, `scopedMiddleware`,
+`scopedMiddlewarePosition` and `injection` policy options.
+
+### `RequestGeneration`
+
+`id`, `sequence`, `status`, `degradation`, `signal`, `modulesSettled`,
+`injectSlice`, `injectReducer`, `injectMiddleware`, `injectModule`,
+`trackDisposable`, `subscribe`, `validate`, `commit`, `rollback`, `end`.
+
+### Types
+
+`RequestInjectionOptions`, `BeginRequestOptions`, `RequestGeneration`,
+`RequestInjectionManager`, `CommitResult`, `InjectionDegradation`,
+`InjectionDegradationCode`, `InjectionGenerationStatus`,
+`InjectionConflictPolicy`, `InjectionSliceLike`, `InjectionModule`,
+`InjectSliceConfig`, `InjectModuleOptions`, `InjectedModuleHandle`,
+`LegacyInjectionSeed`, `CreateScopedStoreOptions`, `ScopedStoreResult`, and
+`InjectionValidationError`.
