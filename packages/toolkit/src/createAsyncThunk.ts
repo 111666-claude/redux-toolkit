@@ -4,6 +4,7 @@ import type { ActionCreatorWithPreparedPayload } from './createAction'
 import { createAction } from './createAction'
 import { isAnyOf } from './matchers'
 import { nanoid } from './nanoid'
+import { getOrInsertComputed } from './utils'
 import type {
   FallbackIfUnknown,
   Id,
@@ -351,6 +352,26 @@ export type AsyncThunkOptions<
    * @default `nanoid`
    */
   idGenerator?: (arg: ThunkArg) => string
+
+  /**
+   * Returns a key identifying requests that share the same underlying work.
+   * Dispatches returning the same key while a request is still in flight join
+   * that request instead of starting a new payload creator. Every waiter keeps
+   * its own `requestId`, `abort()`, promise and dispatched actions, but the
+   * payload creator, condition and pending counters run only once for the whole
+   * shared request.
+   *
+   * Returning `undefined` (the default) means the dispatch is never shared.
+   */
+  requestKey?: (arg: ThunkArg) => string | undefined
+
+  /**
+   * Aborts the request automatically after this many milliseconds unless it has
+   * already settled. A timeout is reported as a `rejected` action whose error
+   * has the name `TimeoutError`, keeping it distinguishable from an explicit
+   * abort (`AbortError`) and a business rejection from the payload creator.
+   */
+  timeout?: number
 } & IsUnknown<
   GetPendingMeta<ThunkApiConfig>,
   {
@@ -529,6 +550,44 @@ type CreateAsyncThunk<CurriedThunkApiConfig extends AsyncThunkConfig> =
   }
 
 const externalAbortMessage = 'External signal was aborted'
+const timeoutAbortMessage = 'The operation was aborted due to timeout'
+
+/**
+ * One in-flight request, possibly shared between several dispatches (the
+ * leader plus its followers). `ownerGeneration` is the generation that owned
+ * this request's key when it started. A shared request only commits while that
+ * generation is still current, so a result arriving after a newer generation
+ * took the key cannot overwrite it. `settled` always resolves once the work
+ * finishes, so every follower waiting on it is released rather than hanging.
+ */
+interface InflightRequest {
+  ownerGeneration: number
+  abortController: AbortController
+  abortReason: string | undefined
+  timedOut: boolean
+  settled: Promise<object>
+  /** Resolves `settled` and releases the request's timer. Called exactly once. */
+  resolveSettled: (action: object) => void
+  abort: (reason?: string) => void
+  clearTimeout: () => void
+}
+
+/**
+ * Per-store bookkeeping. The thunk middleware passes the same `getState` to
+ * every thunk dispatched through one store, so it is a stable identity to key
+ * on without storing anything global. Each `requestKey` maps to at most one
+ * in-flight request and tracks the generation that currently owns it. Entries
+ * are deleted as requests settle, so repeated dispatches cannot accumulate
+ * records or timers.
+ */
+interface ThunkRegistry {
+  /** The generation that currently owns each shared key. */
+  ownerGeneration: Map<string, number>
+  /** Monotonic generation counter, bumped once per dispatch on this store. */
+  generation: number
+  /** Shared requests keyed by the user-provided `requestKey`. */
+  inflight: Map<string, InflightRequest>
+}
 
 export const createAsyncThunk = /* @__PURE__ */ (() => {
   function createAsyncThunk<
@@ -611,6 +670,12 @@ export const createAsyncThunk = /* @__PURE__ */ (() => {
         }),
       )
 
+    // Per-store registry. The thunk middleware hands the same `getState`
+    // function to every thunk of one store, so it is a stable key. Entries are
+    // deleted as soon as their request settles, which keeps repeated dispatches
+    // from accumulating in-flight records or timers.
+    const registries = new WeakMap<() => unknown, ThunkRegistry>()
+
     function actionCreator(
       arg: ThunkArg,
       { signal }: AsyncThunkDispatchConfig = {},
@@ -620,106 +685,208 @@ export const createAsyncThunk = /* @__PURE__ */ (() => {
           ? options.idGenerator(arg)
           : nanoid()
 
-        const abortController = new AbortController()
-        let abortHandler: (() => void) | undefined
-        let abortReason: string | undefined
+        const sharedKey = options?.requestKey?.(arg)
+        // Construct the controller first, so a missing global `AbortController`
+        // throws the same synchronous ReferenceError as before any registry
+        // bookkeeping runs. An existing shared request already owns one.
+        const newAbortController = new AbortController()
 
-        function abort(reason?: string) {
-          abortReason = reason
-          abortController.abort()
+        // Every dispatch gets its own generation. A shared request is only
+        // committed while it still owns the current generation for its key, so
+        // an older request resolving after a newer dispatch cannot overwrite it.
+        const registry = getOrInsertComputed(registries, getState, () => ({
+          generation: 0,
+          ownerGeneration: new Map<string, number>(),
+          inflight: new Map<string, InflightRequest>(),
+        }))
+        const generation = ++registry.generation
+
+        const existing =
+          sharedKey === undefined ? undefined : registry.inflight.get(sharedKey)
+
+        function makeAbortError(reason: string | undefined, timedOut: boolean) {
+          return timedOut
+            ? // eslint-disable-next-line no-throw-literal
+              {
+                name: 'TimeoutError',
+                message: reason || timeoutAbortMessage,
+              }
+            : // eslint-disable-next-line no-throw-literal
+              {
+                name: 'AbortError',
+                message: reason || 'Aborted',
+              }
         }
 
+        // A private request (no `requestKey`, or nothing in flight for it) gets
+        // its own controller and is never tracked in the shared registry.
+        let request: InflightRequest
+        if (existing) {
+          request = existing
+        } else {
+          let timeoutId: ReturnType<typeof setTimeout> | undefined
+          let resolveSettled!: (action: object) => void
+          const entry: InflightRequest = {
+            ownerGeneration: generation,
+            abortController: newAbortController,
+            abortReason: undefined,
+            timedOut: false,
+            settled: undefined as unknown as Promise<object>,
+            resolveSettled: undefined as unknown as (action: object) => void,
+            abort(reason) {
+              if (!newAbortController.signal.aborted) {
+                entry.abortReason = reason
+              }
+              newAbortController.abort()
+            },
+            clearTimeout() {
+              if (timeoutId !== undefined) {
+                clearTimeout(timeoutId)
+                timeoutId = undefined
+              }
+            },
+          }
+
+          if (options?.timeout !== undefined && options.timeout >= 0) {
+            timeoutId = setTimeout(() => {
+              entry.timedOut = true
+              entry.abortReason = timeoutAbortMessage
+              newAbortController.abort()
+            }, options.timeout)
+          }
+
+          entry.settled = new Promise<object>((resolve) => {
+            resolveSettled = resolve
+          })
+          entry.resolveSettled = (action: object) => {
+            entry.clearTimeout()
+            resolveSettled(action)
+          }
+          request = entry
+
+          if (sharedKey !== undefined) {
+            // Only a freshly created request takes ownership; a follower joins
+            // the existing owner without changing the key's generation.
+            registry.ownerGeneration.set(sharedKey, generation)
+            registry.inflight.set(sharedKey, entry)
+          }
+        }
+
+        const { abortController } = request
+        let abortHandler: (() => void) | undefined
+
+        // Each waiter keeps its own `abort`, which forwards to the (possibly
+        // shared) underlying controller. Aborting any waiter cancels the shared
+        // request, and every waiter observes the same terminal outcome.
+        const abort = (reason?: string) => request.abort(reason)
+
+        let detachExternalSignal: (() => void) | undefined
         if (signal) {
           if (signal.aborted) {
             abort(externalAbortMessage)
           } else {
-            signal.addEventListener(
-              'abort',
-              () => abort(externalAbortMessage),
-              { once: true },
-            )
+            const onExternalAbort = () => abort(externalAbortMessage)
+            signal.addEventListener('abort', onExternalAbort, { once: true })
+            detachExternalSignal = () =>
+              signal.removeEventListener('abort', onExternalAbort)
           }
         }
 
         const promise = (async function () {
-          let finalAction: ReturnType<typeof fulfilled | typeof rejected>
+          let finalAction:
+            | ReturnType<typeof fulfilled>
+            | ReturnType<typeof rejected>
           try {
-            let conditionResult = options?.condition?.(arg, { getState, extra })
-            if (isThenable(conditionResult)) {
-              conditionResult = await conditionResult
-            }
-
-            if (conditionResult === false) {
-              // eslint-disable-next-line no-throw-literal
-              throw {
-                name: 'ConditionError',
-                message: 'Aborted due to condition callback returning false.',
-              }
-            }
-            if (abortController.signal.aborted) {
-              // The request was aborted (e.g. via an already-aborted external
-              // signal, or `abort()` called during an async `condition`) before
-              // the `pending` action was dispatched. Treat this as an abort
-              // rather than a condition rejection, so the reason is preserved
-              // and the `rejected` action is not silently swallowed.
-              // eslint-disable-next-line no-throw-literal
-              throw {
-                name: 'AbortError',
-                message: abortReason || 'Aborted',
-              }
-            }
-
-            const abortedPromise = new Promise<never>((_, reject) => {
-              abortHandler = () => {
-                reject({
-                  name: 'AbortError',
-                  message: abortReason || 'Aborted',
-                })
-              }
-              abortController.signal.addEventListener('abort', abortHandler, {
-                once: true,
+            if (existing) {
+              // A follower: the leader already ran the condition and payload
+              // creator. Wait for its result and re-wrap it with this waiter's
+              // own identity, without starting any duplicate work.
+              const baseAction = (await existing.settled) as
+                | ReturnType<typeof fulfilled>
+                | ReturnType<typeof rejected>
+              finalAction = withRequestIdentity(baseAction, requestId, arg)
+            } else {
+              let conditionResult = options?.condition?.(arg, {
+                getState,
+                extra,
               })
-            })
-            dispatch(
-              pending(
-                requestId,
-                arg,
-                options?.getPendingMeta?.(
-                  { requestId, arg },
-                  { getState, extra },
-                ),
-              ) as any,
-            )
-            finalAction = await Promise.race([
-              abortedPromise,
-              Promise.resolve(
-                payloadCreator(arg, {
-                  dispatch,
-                  getState,
-                  extra,
+              if (isThenable(conditionResult)) {
+                conditionResult = await conditionResult
+              }
+
+              if (conditionResult === false) {
+                // eslint-disable-next-line no-throw-literal
+                throw {
+                  name: 'ConditionError',
+                  message: 'Aborted due to condition callback returning false.',
+                }
+              }
+              if (abortController.signal.aborted) {
+                // The request was aborted (e.g. via an already-aborted external
+                // signal, `abort()` during an async `condition`, or a timeout)
+                // before the `pending` action was dispatched. Preserve the
+                // abort/timeout reason instead of reporting a condition
+                // rejection, so the `rejected` action is not silently swallowed.
+                throw makeAbortError(request.abortReason, request.timedOut)
+              }
+
+              const abortedPromise = new Promise<never>((_, reject) => {
+                abortHandler = () => {
+                  reject(makeAbortError(request.abortReason, request.timedOut))
+                }
+                abortController.signal.addEventListener('abort', abortHandler, {
+                  once: true,
+                })
+              })
+              dispatch(
+                pending(
                   requestId,
-                  signal: abortController.signal,
-                  abort,
-                  rejectWithValue: ((
-                    value: RejectedValue,
-                    meta?: RejectedMeta,
-                  ) => {
-                    return new RejectWithValue(value, meta)
-                  }) as any,
-                  fulfillWithValue: ((value: unknown, meta?: FulfilledMeta) => {
-                    return new FulfillWithMeta(value, meta)
-                  }) as any,
+                  arg,
+                  options?.getPendingMeta?.(
+                    { requestId, arg },
+                    { getState, extra },
+                  ),
+                ) as any,
+              )
+              finalAction = await Promise.race([
+                abortedPromise,
+                Promise.resolve(
+                  payloadCreator(arg, {
+                    dispatch,
+                    getState,
+                    extra,
+                    requestId,
+                    signal: abortController.signal,
+                    abort,
+                    rejectWithValue: ((
+                      value: RejectedValue,
+                      meta?: RejectedMeta,
+                    ) => {
+                      return new RejectWithValue(value, meta)
+                    }) as any,
+                    fulfillWithValue: ((
+                      value: unknown,
+                      meta?: FulfilledMeta,
+                    ) => {
+                      return new FulfillWithMeta(value, meta)
+                    }) as any,
+                  }),
+                ).then((result) => {
+                  if (result instanceof RejectWithValue) {
+                    throw result
+                  }
+                  if (result instanceof FulfillWithMeta) {
+                    return fulfilled(
+                      result.payload,
+                      requestId,
+                      arg,
+                      result.meta,
+                    )
+                  }
+                  return fulfilled(result as any, requestId, arg)
                 }),
-              ).then((result) => {
-                if (result instanceof RejectWithValue) {
-                  throw result
-                }
-                if (result instanceof FulfillWithMeta) {
-                  return fulfilled(result.payload, requestId, arg, result.meta)
-                }
-                return fulfilled(result as any, requestId, arg)
-              }),
-            ])
+              ])
+            }
           } catch (err) {
             finalAction =
               err instanceof RejectWithValue
@@ -729,11 +896,13 @@ export const createAsyncThunk = /* @__PURE__ */ (() => {
             if (abortHandler) {
               abortController.signal.removeEventListener('abort', abortHandler)
             }
+            detachExternalSignal?.()
           }
+
           // We dispatch the result action _after_ the catch, to avoid having any errors
           // here get swallowed by the try/catch block,
           // per https://twitter.com/dan_abramov/status/770914221638942720
-          // and https://github.com/reduxjs/redux-toolkit/blob/e85eb17b39a2118d859f7b7746e0f3fee523e089/docs/tutorials/advanced-tutorial.md#async-error-handling-logic-in-thunks
+          // and https://github.com/redux-toolkit/blob/e85eb17b39a2118d859f7b7746e0f3fee523e089/docs/tutorials/advanced-tutorial.md#async-error-handling-logic-in-thunks
 
           const skipDispatch =
             options &&
@@ -744,8 +913,29 @@ export const createAsyncThunk = /* @__PURE__ */ (() => {
           if (!skipDispatch) {
             dispatch(finalAction as any)
           }
+
+          if (!existing) {
+            // The generation guard runs inside the same async function as the
+            // work (rather than in an extra `.then`), keeping the timing of the
+            // returned promise identical to a non-shared thunk. A private
+            // request always commits; a shared request only while its generation
+            // still owns the key and it is still the registered in-flight
+            // request. Either way `settled` resolves, so followers never hang.
+            const ownsKey =
+              sharedKey === undefined ||
+              (registry.ownerGeneration.get(sharedKey) ===
+                request.ownerGeneration &&
+                registry.inflight.get(sharedKey) === request)
+            if (ownsKey && sharedKey !== undefined) {
+              registry.inflight.delete(sharedKey)
+              registry.ownerGeneration.delete(sharedKey)
+            }
+            request.resolveSettled(finalAction)
+          }
+
           return finalAction
         })()
+
         return Object.assign(promise as SafePromise<any>, {
           abort,
           requestId,
@@ -754,6 +944,20 @@ export const createAsyncThunk = /* @__PURE__ */ (() => {
             return promise.then<any>(unwrapResult)
           },
         })
+      }
+    }
+
+    // Re-identifies a leader's terminal action for a follower so every waiter
+    // resolves to an action carrying its own `requestId` and `arg`, while the
+    // payload, error and every status flag stay shared and unchanged.
+    function withRequestIdentity<T extends object>(
+      action: T,
+      requestId: string,
+      arg: ThunkArg,
+    ): T {
+      return {
+        ...action,
+        meta: { ...(action as any).meta, requestId, arg },
       }
     }
 

@@ -142,6 +142,8 @@ export type AsyncThunkOptions<
   dispatchConditionRejection?: boolean
   serializeError?: (x: unknown) => GetSerializedErrorType<ThunkApiConfig>
   idGenerator?: (arg: ThunkArg) => string
+  requestKey?: (arg: ThunkArg) => string | undefined
+  timeout?: number
 } & IsUnknown<
   GetPendingMeta<ThunkApiConfig>,
   {
