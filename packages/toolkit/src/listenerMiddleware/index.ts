@@ -13,6 +13,7 @@ import {
 } from './exceptions'
 import {
   createDelay,
+  createGuardedDispatch,
   createPause,
   raceWithSignal,
   runTask,
@@ -120,7 +121,9 @@ const createFork = (
         try {
           result = (await taskExecutor({
             getState: api.getState,
-            dispatch: api.dispatch,
+            // Only an active task may dispatch, so a late action from a
+            // cancelled or failed fork cannot reach the store.
+            dispatch: createGuardedDispatch(signal, api.dispatch),
             pause: createPause(signal),
             delay: createDelay(signal),
             signal,
@@ -500,6 +503,10 @@ export const createListenerMiddleware = <
       api.getState,
     )
     const autoJoinPromises = new Set<Promise<unknown>>()
+    // The listener execution is the root of the task scope tree. Its dispatch
+    // and every fork's dispatch are blocked once this scope is cancelled or
+    // completes, so no late action can reach the store after teardown.
+    const guardedDispatch = createGuardedDispatch(signal, api.dispatch)
 
     try {
       entry.pending.add(internalTaskController)
@@ -518,6 +525,7 @@ export const createListenerMiddleware = <
           pause: createPause<any>(signal),
           extra,
           signal,
+          dispatch: guardedDispatch,
           fork: createFork(signal, autoJoinPromises, api, onError),
           unsubscribe: entry.unsubscribe,
           subscribe: () => {

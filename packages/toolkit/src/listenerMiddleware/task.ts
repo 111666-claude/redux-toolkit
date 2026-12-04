@@ -1,3 +1,4 @@
+import type { Dispatch, UnknownAction } from 'redux'
 import { TaskAbortError } from './exceptions'
 import type { TaskResult } from './types'
 import { addAbortSignalListener, catchRejection, noop } from './utils'
@@ -11,6 +12,27 @@ import { addAbortSignalListener, catchRejection, noop } from './utils'
 export const validateActive = (signal: AbortSignal): void => {
   if (signal.aborted) {
     throw new TaskAbortError(signal.reason)
+  }
+}
+
+/**
+ * Wraps a store `dispatch` in a task scope. An action is only forwarded while
+ * the scope's task is still active, so a task that was cancelled, failed, or
+ * whose parent scope stopped cannot commit a late action to the store.
+ *
+ * The rejection is a {@link TaskAbortError} carrying the scope's abort reason,
+ * keeping the blocked action tied to the task that tried to dispatch it.
+ * @param signal The abort signal of the task's scope.
+ * @param dispatch The underlying store dispatch.
+ */
+export const createGuardedDispatch = (
+  signal: AbortSignal,
+  dispatch: Dispatch<UnknownAction>,
+): Dispatch<UnknownAction> => {
+  // Keep the dispatch generic so the action's own type is the return type.
+  return <T extends UnknownAction>(action: T): T => {
+    validateActive(signal)
+    return dispatch(action)
   }
 }
 
